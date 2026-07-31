@@ -1,18 +1,21 @@
 /**
  * EasyTier WebSocket 中继房间实现
  *
- * 本文件实现了 WebSocket 连接管理、心跳检测和断线清理功能
- * 主要修复了原版存在的"幽灵节点"问题，实现了秒级断线检测和实时设备列表刷新
+ * 基于 Cloudflare Durable Objects WebSocket Hibernation API。
  *
- * 核心改进：
- * - 心跳机制优化：10秒心跳间隔，25秒超时判定
- * - 主动清理机制：超时后立即触发全局网络清理
- * - 防抖保护：防止重复清理导致的广播风暴
- * - 0值绕过修复：避免从未发过Pong的死连接成为永久幽灵
- * - 双端点 /ws + /ws2 错开断开：规避 Cloudflare Workers 免费 WS 100s 限制
+ * Hibernation 适配要点（对照 CF 官方文档）：
+ * 1. 入站 WebSocket（DO 作为服务器）支持休眠，无时长限制，不需要主动断开规避 100s。
+ * 2. Cloudflare 运行时自动处理传输层 ping/pong，断线时调用 webSocketClose 回调，
+ *    无需手动 setInterval 心跳。
+ * 3. setTimeout / setInterval 会阻止 DO 进入休眠，持续产生 Duration 费用，
+ *    因此全部移除，依赖 CF 事件驱动（webSocketMessage / webSocketClose）。
+ * 4. 休眠后 DO 被回收，重建时 constructor 重新执行，通过 getWebSockets() +
+ *    deserializeAttachment() 恢复每条连接的元数据（peerId/groupKey/endpointType 等）。
+ *
+ * 保留的应用层 Ping/Pong 处理：EasyTier 协议层有自己的 Ping/Pong 包，
+ * 客户端主动��� Ping 时服务端仍回 Pong（handlePing），兼容客户端心跳预期。
  *
  * @file relay_room.js
- * @version 2.1.0
  */
 
 import { Buffer } from 'buffer';
@@ -24,8 +27,6 @@ import { handleRpcReq, handleRpcResp } from './core/rpc_handler.js';
 import { getPeerManager } from './core/peer_manager.js';
 import { randomU64String } from './core/crypto.js';
 
-const WS_OPEN = (typeof WebSocket !== 'undefined' && WebSocket.OPEN) ? WebSocket.OPEN : 1;
-
 export class RelayRoom {
   constructor(state, env) {
     this.state = state;
@@ -34,25 +35,14 @@ export class RelayRoom {
     this.peerManager = getPeerManager();
     this.peerManager.setTypes(this.types);
 
-    // 读取错开断开配置
-    this.wsDisconnectMs = Number(env.WS_DISCONNECT_INTERVAL_MS || 90000);
-    this.ws2FirstDisconnectMs = Number(env.WS2_FIRST_DISCONNECT_INTERVAL_MS || 45000);
-    this.ws2DisconnectMs = Number(env.WS2_DISCONNECT_INTERVAL_MS || 90000);
-
-    // 记录每个客户端 peerId 是否已经至少连接过一次 /ws2。
-    // 在 Durable Object 内以普通属性保存（同一 DO 实例存活期间有效；DO 休眠后
-    // 重建会丢失，重建后 /ws2 第一次连接会再次按首次 45s 处理，这是可接受的）。
-    this.ws2ConnectedPeers = new Set();
-
-    // Restore sockets after hibernation to keep metadata
+    // 休眠恢复：重建每条 WebSocket 的元数据并重新注册到 peerManager。
+    // CF 在 DO 重建后会把所有存活连接通过 getWebSockets() 返回。
     this.state.getWebSockets().forEach((ws) => this._restoreSocket(ws));
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     const endpoint = url.searchParams.get('endpoint') || EndpointType.WS;
-    const wsPath = '/' + (endpoint === EndpointType.WS2 ? (this.env.WS2_PATH || 'ws2') : (this.env.WS_PATH || 'ws'));
-    // 这里不再严格校验 pathname，只要 Upgrade 正常即可（外层 Worker 已路由）
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('Expected websocket', { status: 400 });
     }
@@ -60,14 +50,12 @@ export class RelayRoom {
     const pair = new WebSocketPair();
     const server = pair[1];
     const client = pair[0];
-    await this.handleSession(server, endpoint);
+    // acceptWebSocket 让连接进入 Hibernation 模式：无消息时 DO 可休眠，
+    // 有消息时 CF 自动唤醒并调用 webSocketMessage。
+    this.state.acceptWebSocket(server);
+    this._initSocket(server, {}, endpoint);
 
     return new Response(null, { status: 101, webSocket: client });
-  }
-
-  async handleSession(webSocket, endpointType) {
-    this.state.acceptWebSocket(webSocket);
-    this._initSocket(webSocket, {}, endpointType);
   }
 
   async webSocketMessage(ws, message) {
@@ -96,10 +84,6 @@ export class RelayRoom {
         case PacketType.HandShake:
           console.log(`[ws] -> handleHandshake payload hex=${payload.toString('hex')}`);
           handleHandshake(ws, header, payload, this.types);
-          // 握手成功后，按端点类型启动错开的服务端主动断开定时器
-          if (ws.peerId) {
-            this.scheduleServerDisconnect(ws);
-          }
           break;
         case PacketType.Ping:
           handlePing(ws, header, payload);
@@ -123,7 +107,6 @@ export class RelayRoom {
             handleRpcResp(ws, header, payload, this.types);
             break;
           }
-          // If toPeerId is not our server peerId, forward to the target peer
           if (header.packetType !== PacketType.Data) {
             console.log(`[ws] -> forward RpcResp type=${header.packetType} from=${header.fromPeerId} to=${header.toPeerId} len=${payload.length}`);
           }
@@ -144,25 +127,16 @@ export class RelayRoom {
   }
 
   async webSocketClose(ws) {
-    // 【修复】：加入防抖锁，防止风暴
+    // 防抖锁，防止风暴
     if (ws.isCleanedUp) return;
     ws.isCleanedUp = true;
-
-    if (ws.heartbeatInterval) {
-      clearInterval(ws.heartbeatInterval);
-      ws.heartbeatInterval = null;
-    }
-    if (ws.disconnectTimer) {
-      clearTimeout(ws.disconnectTimer);
-      ws.disconnectTimer = null;
-    }
 
     if (ws.peerId) {
       const groupKey = ws.groupKey;
       const removed = this.peerManager.removePeer(ws);
       if (removed) {
         try {
-          // 【修复】：强制携带 forceFull: true 广播，强推给所有存活节点
+          // 强制携带 forceFull: true 广播，强推给所有存活节点
           this.peerManager.broadcastRouteUpdate(this.types, groupKey, null, { forceFull: true });
         } catch (_) { }
       }
@@ -188,14 +162,10 @@ export class RelayRoom {
     ws.groupKey = meta.groupKey || null;
     ws.domainName = meta.domainName || null;
     ws.lastSeen = Date.now();
-    ws.lastPingSent = 0;
-    // 【修复】：初始化为当前时间，避免 0 值导致的永久免死金牌
-    ws.lastPongReceived = Date.now();
     ws.serverSessionId = meta.serverSessionId || randomU64String();
     ws.weAreInitiator = false;
     ws.crypto = { enabled: false };
-    ws.heartbeatInterval = null;
-    ws.disconnectTimer = null;
+    // 保存元数据到 attachment，供 Hibernation 恢复时使用
     ws.serializeAttachment?.({
       peerId: ws.peerId,
       groupKey: ws.groupKey,
@@ -203,9 +173,6 @@ export class RelayRoom {
       serverSessionId: ws.serverSessionId,
       endpointType: ws.endpointType,
     });
-
-    // 启动心跳机制
-    this._startHeartbeat(ws);
   }
 
   _restoreSocket(ws) {
@@ -217,93 +184,10 @@ export class RelayRoom {
     }
   }
 
-  _startHeartbeat(ws) {
-    if (ws.heartbeatInterval) {
-      clearInterval(ws.heartbeatInterval);
-    }
-
-    // 缩短超时判定周期，提升列表刷新速度
-    const heartbeatInterval = 10000;
-    const connectionTimeout = 25000;
-    const checkInterval = 5000;
-
-    console.log(`[heartbeat] Starting heartbeat for peer ${ws.peerId} endpoint=${ws.endpointType}`);
-
-    ws.heartbeatInterval = setInterval(() => {
-      try {
-        if (ws.readyState === WS_OPEN) {
-          const now = Date.now();
-          if (now - ws.lastPingSent > heartbeatInterval) {
-            this._sendPing(ws);
-            ws.lastPingSent = now;
-          }
-
-          // 【修复】：删掉原版错误的 > 0 判断，超时后主动触发全局网络清理
-          if (now - ws.lastPongReceived > connectionTimeout) {
-            console.log(`[heartbeat] Connection timeout for peer ${ws.peerId}, forcing cleanup`);
-            this.webSocketClose(ws);
-            try { ws.close(); } catch(_) {}
-            return;
-          }
-        } else {
-          this.webSocketClose(ws);
-        }
-      } catch (e) {
-        console.error('[heartbeat] Error in heartbeat interval:', e);
-      }
-    }, checkInterval);
-  }
-
-  _sendPing(ws) {
-    try {
-      if (ws.readyState === WS_OPEN) {
-        const pingData = Buffer.from('ping');
-        const header = createHeader(ws.serverPeerId, ws.peerId, PacketType.Ping, pingData.length);
-        ws.send(Buffer.concat([header, pingData]));
-        console.log(`[heartbeat] Sent ping to peer ${ws.peerId} from ${ws.serverPeerId}`);
-      }
-    } catch (e) {
-      console.error(`[heartbeat] Failed to send ping to peer ${ws.peerId}:`, e);
-    }
-  }
-
   _handlePong(ws) {
-    ws.lastPongReceived = Date.now();
-    console.log(`[heartbeat] Received pong from peer ${ws.peerId}`);
-  }
-
-  /**
-   * 在握手完成后启动服务端主动断开定时器。
-   * - /ws  : 到 wsDisconnectMs (90s) 时断开
-   * - /ws2 : 若该 peer 是首次连 /ws2，则到 ws2FirstDisconnectMs (45s) 断开；
-   *          否则到 ws2DisconnectMs (90s) 断开。
-   * 这样 /ws 与 /ws2 的断开时间永久错开 45s，保证任意时刻至少有一路连接存活。
-   */
-  scheduleServerDisconnect(ws) {
-    if (ws.disconnectTimer) {
-      clearTimeout(ws.disconnectTimer);
-    }
-    let delay;
-    if (ws.endpointType === EndpointType.WS2) {
-      const isFirst = !this.ws2ConnectedPeers.has(ws.peerId);
-      delay = isFirst ? this.ws2FirstDisconnectMs : this.ws2DisconnectMs;
-      this.ws2ConnectedPeers.add(ws.peerId);
-      console.log(`[disconnect] /ws2 peer=${ws.peerId} isFirst=${isFirst} will close in ${delay}ms`);
-    } else {
-      delay = this.wsDisconnectMs;
-      console.log(`[disconnect] /ws peer=${ws.peerId} will close in ${delay}ms`);
-    }
-
-    ws.disconnectTimer = setTimeout(() => {
-      try {
-        if (ws.readyState === WS_OPEN) {
-          console.log(`[disconnect] server-initiated close for peer=${ws.peerId} endpoint=${ws.endpointType}`);
-          // 使用 4000 自定义关闭码，便于客户端识别为"服务端主动断开，应立即重连"
-          try { ws.close(4000, 'server-rotate'); } catch (_) {}
-        }
-      } catch (e) {
-        console.error('[disconnect] error during scheduled close:', e);
-      }
-    }, delay);
+    // 应用层 Pong：更新活跃时间。不再用于超时检测（由 CF 传输层负责断线检测），
+    // 保留是为了兼容 EasyTier 客户端的应用层心跳协议。
+    ws.lastSeen = Date.now();
+    console.log(`[ws] Received pong from peer ${ws.peerId}`);
   }
 }
