@@ -371,26 +371,31 @@ export class PeerManager {
 
   onRouteSessionAck(groupKey, peerId, theirSessionId, weAreInitiator) {
     const s = this._getSession(groupKey, peerId, true);
-    const isNewSession = s.dstSessionId !== theirSessionId;
-    
+    const sidStr = theirSessionId !== null && theirSessionId !== undefined ? String(theirSessionId) : null;
+    const isNewSession = s.dstSessionId !== sidStr;
+
     if (isNewSession) {
-      console.log(`[SessionAck] New session detected for peer ${peerId}, resetting all version info`);
+      if (this._getEnv('DEBUG') === '1') {
+        console.log(`[SessionAck] New session detected for peer ${peerId}, resetting all version info`);
+      }
       s.peerInfoVerMap.clear();
       s.connBitmapVerMap.clear();
       s.foreignNetVer = 0;
       s.lastConnBitmapSig = null;
-      
+
       // 强制重置连接版本，确保重连后能获取完整的连接位图
       const connVersions = this._getPeerConnVersionMap(groupKey, true);
       connVersions.set(peerId, 1); // 重置为初始版本
     }
-    
-    s.dstSessionId = theirSessionId;
+
+    s.dstSessionId = sidStr;
     if (typeof weAreInitiator === 'boolean') {
       s.weAreInitiator = weAreInitiator;
     }
-    
-    console.log(`[SessionAck] Session updated for peer ${peerId}: newSession=${isNewSession}, weAreInitiator=${weAreInitiator}`);
+
+    if (this._getEnv('DEBUG') === '1') {
+      console.log(`[SessionAck] Session updated for peer ${peerId}: newSession=${isNewSession}, weAreInitiator=${weAreInitiator}`);
+    }
   }
 
   addPeer(peerId, ws) {
@@ -458,6 +463,27 @@ export class PeerManager {
       console.log(`[PeerCleanup] Removed connection for peer ${peerId} from group ${groupKey}, stillConnected=${stillConnected}`);
     }
     return true;
+  }
+
+  pruneDisconnectedPeerInfos() {
+    for (const [groupKey, infos] of this.peerInfosByGroup.entries()) {
+      const peers = this._getPeersMap(groupKey, false);
+      let changed = false;
+      for (const pid of infos.keys()) {
+        if (pid === MY_PEER_ID || pid === MY_PEER_ID_WS2) continue;
+        if (!peers || !peers.has(pid)) {
+          infos.delete(pid);
+          changed = true;
+        }
+      }
+      if (infos.size === 0) {
+        this.peerInfosByGroup.delete(groupKey);
+        changed = true;
+      }
+      if (changed) {
+        this._persistGroupPeerInfos(groupKey);
+      }
+    }
   }
 
   _persistGroupPeerInfos(groupKey) {
@@ -659,7 +685,9 @@ export class PeerManager {
       if (forceFullLocal || version > prev) {
         peerInfosItems.push(info);
         session.peerInfoVerMap.set(pid, version);
-        console.log(`[RouteUpdate] Including peer ${pid} in update, forceFull=${forceFullLocal}, version=${version} > prev=${prev}`);
+        if (this._getEnv('DEBUG') === '1') {
+          console.log(`[RouteUpdate] Including peer ${pid} in update, forceFull=${forceFullLocal}, version=${version} > prev=${prev}`);
+        }
       }
     }
 
@@ -720,7 +748,9 @@ export class PeerManager {
         }
       }
 
-      console.log(`[ConnBitmap] Created hub-spoke topology for ${peerIdVersions.length} peers (${edgeCount} directed edges, star via server endpoints)`);
+      if (this._getEnv('DEBUG') === '1') {
+        console.log(`[ConnBitmap] Created hub-spoke topology for ${peerIdVersions.length} peers (${edgeCount} directed edges, star via server endpoints)`);
+      }
 
       const bitmapBuf = Buffer.from(bitmap);
       const sig = `${peerIdVersions.map(p => p.peerId).join(',')}|${bitmapBuf.toString('hex')}`;

@@ -250,11 +250,13 @@ export function handleRpcReq(ws, header, payload, types) {
       const req = types.SyncRouteInfoRequest.decode(innerReqBody);
       const desc = descriptor || {};
       const fromPeerId = header.fromPeerId;
-      console.log(`RPC Request descriptor from ${fromPeerId}: domain=${desc.domainName}, service=${desc.serviceName}, proto=${desc.protoName}, method=${desc.methodIndex}`);
-      const peerInfosCount = req.peerInfos ? req.peerInfos.items.length : 0;
-      const hasConnBitmap = !!req.connBitmap;
-      const hasForeignNet = !!req.foreignNetworkInfos;
-      console.log(`SyncRouteInfo details: SessionID=${req.mySessionId}, Initiator=${req.isInitiator}, PeerInfosCount=${peerInfosCount}, HasConnBitmap=${hasConnBitmap}, HasForeignNet=${hasForeignNet}`);
+      if (debug) {
+        const peerInfosCount = req.peerInfos ? req.peerInfos.items.length : 0;
+        const hasConnBitmap = !!req.connBitmap;
+        const hasForeignNet = !!req.foreignNetworkInfos;
+        console.log(`RPC Request descriptor from ${fromPeerId}: domain=${desc.domainName}, service=${desc.serviceName}, proto=${desc.protoName}, method=${desc.methodIndex}`);
+        console.log(`SyncRouteInfo details: SessionID=${req.mySessionId}, Initiator=${req.isInitiator}, PeerInfosCount=${peerInfosCount}, HasConnBitmap=${hasConnBitmap}, HasForeignNet=${hasForeignNet}`);
+      }
       if (descriptor.methodIndex === 0 || descriptor.methodIndex === 1) {
         handleSyncRouteInfo(ws, fromPeerId, rpcPacket, req, types);
         return;
@@ -339,7 +341,9 @@ export function handleRpcResp(ws, header, payload, types) {
         const sessionId = resp && resp.sessionId ? resp.sessionId : null;
         if (sessionId && ws && ws.groupKey !== undefined) {
           pm().onRouteSessionAck(ws.groupKey, header.fromPeerId, sessionId, ws.weAreInitiator);
-          console.log(`RpcResp SyncRouteInfoResponse from=${header.fromPeerId} sessionId=${sessionId} acked`);
+          if (debug) {
+            console.log(`RpcResp SyncRouteInfoResponse from=${header.fromPeerId} sessionId=${sessionId} acked`);
+          }
         }
       } catch (e) {
         console.error(`Decode SyncRouteInfoResponse failed from ${header.fromPeerId}: ${e.message}`);
@@ -362,6 +366,7 @@ export function handleRpcResp(ws, header, payload, types) {
 
 function handleSyncRouteInfo(ws, fromPeerId, reqRpcPacket, syncReq, types) {
   const groupKey = ws && ws.groupKey ? String(ws.groupKey) : '';
+  const debug = ws?.env?.DEBUG === '1';
 
   if (!ws.serverSessionId) {
     ws.serverSessionId = randomU64String();
@@ -377,7 +382,9 @@ function handleSyncRouteInfo(ws, fromPeerId, reqRpcPacket, syncReq, types) {
   
   // 处理路由信息中的 peer 信息
   if (syncReq.peerInfos && syncReq.peerInfos.items) {
-    console.log(`[SyncRoute] Processing ${syncReq.peerInfos.items.length} peer infos from ${fromPeerId}`);
+    if (debug) {
+      console.log(`[SyncRoute] Processing ${syncReq.peerInfos.items.length} peer infos from ${fromPeerId}`);
+    }
     
     syncReq.peerInfos.items.forEach(info => {
       if (info.peerId !== MY_PEER_ID && info.peerId !== MY_PEER_ID_WS2) {
@@ -401,8 +408,10 @@ function handleSyncRouteInfo(ws, fromPeerId, reqRpcPacket, syncReq, types) {
         const directPeers = pm().listPeerIdsInGroup(groupKey);
         if (!directPeers.includes(info.peerId)) {
           hasSubPeers = true;
-          console.log(`[SyncRoute] Discovered sub-peer ${info.peerId} via ${fromPeerId}, NAT type: ${info.udpStunInfo}, disable_p2p: ${info.featureFlag && info.featureFlag.disableP2p}`);
-        } else {
+          if (debug) {
+            console.log(`[SyncRoute] Discovered sub-peer ${info.peerId} via ${fromPeerId}, NAT type: ${info.udpStunInfo}, disable_p2p: ${info.featureFlag && info.featureFlag.disableP2p}`);
+          }
+        } else if (debug) {
           console.log(`[SyncRoute] Updated peer ${info.peerId}, NAT type: ${info.udpStunInfo}, disable_p2p: ${info.featureFlag && info.featureFlag.disableP2p}`);
         }
       }
@@ -444,11 +453,11 @@ function handleSyncRouteInfo(ws, fromPeerId, reqRpcPacket, syncReq, types) {
     console.warn(`Client sent COMPRESSED RPC body (Algo: ${reqRpcPacket.compressionInfo.algo}). We might have failed to decode it correctly if we didn't decompress.`);
   }
 
-  // Respond with SyncRouteInfoResponse - wrapped in try-catch to ensure response always sends
-  // This fixes the "sync_route_info failed timeout" error that prevents DO hibernation
   try {
     sendRpcResponse(ws, fromPeerId, reqRpcPacket, types, respBytes);
-    console.log(`Sent SyncRouteInfoResponse to peer ${fromPeerId}, transactionId=${reqRpcPacket.transactionId}`);
+    if (debug) {
+      console.log(`Sent SyncRouteInfoResponse to peer ${fromPeerId}, transactionId=${reqRpcPacket.transactionId}`);
+    }
   } catch (e) {
     console.error(`CRITICAL: Failed to send SyncRouteInfoResponse to peer ${fromPeerId}: ${e.message}`);
     // Don't rethrow - we want the RPC to complete even if pushRouteUpdateTo fails
@@ -457,7 +466,9 @@ function handleSyncRouteInfo(ws, fromPeerId, reqRpcPacket, syncReq, types) {
   // After responding, push our current route info back to the requester (mirrors node behavior).
   try {
     pm().pushRouteUpdateTo(fromPeerId, ws, types, { forceFull: true });
-    console.log(`Successfully pushed route update to peer ${fromPeerId}`);
+    if (debug) {
+      console.log(`Successfully pushed route update to peer ${fromPeerId}`);
+    }
   } catch (e) {
     console.error(`Failed to push route update to peer ${fromPeerId}:`, e);
   }
@@ -466,7 +477,9 @@ function handleSyncRouteInfo(ws, fromPeerId, reqRpcPacket, syncReq, types) {
   if (hasNewPeers || hasSubPeers) {
     try {
       pm().broadcastRouteUpdate(types, groupKey, fromPeerId, { forceFull: true });
-      console.log(`Successfully broadcast route update for group ${groupKey} (newPeers:${hasNewPeers}, subPeers:${hasSubPeers})`);
+      if (debug) {
+        console.log(`Successfully broadcast route update for group ${groupKey} (newPeers:${hasNewPeers}, subPeers:${hasSubPeers})`);
+      }
     } catch (e) {
       console.error(`Failed to broadcast route update for group ${groupKey}:`, e);
     }

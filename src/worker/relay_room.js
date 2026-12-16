@@ -56,6 +56,8 @@ export class RelayRoom {
         console.warn('[Hibernation] Failed to restore peerInfos from storage:', e.message);
       }
       this.state.getWebSockets().forEach((ws) => this._restoreSocket(ws));
+      // 清理 storage 中已不再在线的残留节点信息，避免幽灵节点复活
+      this.peerManager.pruneDisconnectedPeerInfos();
     });
   }
 
