@@ -100,7 +100,8 @@ function makeStubPeerInfo(peerId, networkLength) {
 }
 
 // 服务器自身信息：/ws 用 MY_PEER_ID，/ws2 用 MY_PEER_ID_WS2，客户端视作两台独立服务器。
-function makeServerPeerInfo(peerId) {
+function makeServerPeerInfo(peerId, env = null) {
+  const getEnv = (k) => env?.[k] ?? (typeof process !== 'undefined' ? process.env?.[k] : undefined);
   const info = {
     peerId,
     instId: makeInstId(),
@@ -119,18 +120,19 @@ function makeServerPeerInfo(peerId) {
       disableP2p: false,
       ipv6PublicAddrProvider: false,
     },
-    networkLength: Number(process.env.EASYTIER_NETWORK_LENGTH || 24),
-    easytierVersion: process.env.EASYTIER_VERSION || "cf-et-ws",
+    networkLength: Number(getEnv('EASYTIER_NETWORK_LENGTH') || 24),
+    easytierVersion: getEnv('EASYTIER_VERSION') || "cf-et-ws",
     lastUpdate: { seconds: Math.floor(Date.now() / 1000), nanos: 0 },
-    hostname: process.env.EASYTIER_HOSTNAME || "CF-ETSV",
+    hostname: getEnv('EASYTIER_HOSTNAME') || "CF-ETSV",
     udpStunInfo: 1, // 服务器设置为 OpenInternet，作为中继节点可达
     peerRouteId: randomU64String(),
     groups: [],
   };
 
-  if (process.env.EASYTIER_IPV4_ADDR) {
-    info.ipv4Addr = { addr: parseIpv4ToU32Be(process.env.EASYTIER_IPV4_ADDR) };
-  } else if (process.env.EASYTIER_AUTO_IPV4_ADDR === '1') {
+  const ipv4Addr = getEnv('EASYTIER_IPV4_ADDR');
+  if (ipv4Addr) {
+    info.ipv4Addr = { addr: parseIpv4ToU32Be(ipv4Addr) };
+  } else if (getEnv('EASYTIER_AUTO_IPV4_ADDR') === '1') {
     const lastOctet = (Number(peerId) % 250) + 2;
     info.ipv4Addr = { addr: parseIpv4ToU32Be(`10.0.0.${lastOctet}`) };
   }
@@ -146,18 +148,51 @@ export class PeerManager {
     this.routeSessions = new Map(); // groupKey -> peerId -> session state
     this.peerConnVersions = new Map(); // groupKey -> peerId -> version
     this.types = null;
+    this.env = null;
+    this.storage = null;
 
     this.allowVirtualIP = false;
-    this.ipConfiguredByEnv = !!process.env.EASYTIER_IPV4_ADDR;
-    this.netConfiguredByEnv = process.env.EASYTIER_NETWORK_LENGTH !== undefined;
+    this.ipConfiguredByEnv = false;
+    this.netConfiguredByEnv = false;
     this.ipAutoAssigned = false;
     // 服务器自身信息，按端点区分：/ws 用 MY_PEER_ID，/ws2 用 MY_PEER_ID_WS2
     this.myInfo = null;
     this.myInfoWs2 = null;
-    this.sessionTtlMs = Number(process.env.EASYTIER_SESSION_TTL_MS || 3 * 60 * 1000);
+    this.sessionTtlMs = 3 * 60 * 1000;
     this.lastSessionCleanup = 0;
+    this.globalNetworkVersion = Math.floor(Date.now() / 1000) % 2000000000;
+    this.lastTopologySigByGroup = new Map();
 
-    this.pureP2PMode = (process.env.EASYTIER_DISABLE_RELAY === '1');
+    this.pureP2PMode = false;
+    this._syncEnvConfig();
+  }
+
+  _getEnv(key, fallback = undefined) {
+    if (this.env && this.env[key] !== undefined) return this.env[key];
+    if (typeof process !== 'undefined' && process.env && process.env[key] !== undefined) return process.env[key];
+    return fallback;
+  }
+
+  _syncEnvConfig() {
+    this.ipConfiguredByEnv = !!this._getEnv('EASYTIER_IPV4_ADDR');
+    this.netConfiguredByEnv = this._getEnv('EASYTIER_NETWORK_LENGTH') !== undefined;
+    this.sessionTtlMs = Number(this._getEnv('EASYTIER_SESSION_TTL_MS') || 3 * 60 * 1000);
+    this.pureP2PMode = (this._getEnv('EASYTIER_DISABLE_RELAY') === '1');
+  }
+
+  setEnv(env) {
+    this.env = env || null;
+    this._syncEnvConfig();
+    if (this.myInfo) {
+      this.myInfo.featureFlag = { ...this.myInfo.featureFlag, avoidRelayData: this.pureP2PMode };
+    }
+    if (this.myInfoWs2) {
+      this.myInfoWs2.featureFlag = { ...this.myInfoWs2.featureFlag, avoidRelayData: this.pureP2PMode };
+    }
+  }
+
+  setStorage(storage) {
+    this.storage = storage || null;
   }
 
   setTypes(types) {
@@ -166,7 +201,7 @@ export class PeerManager {
 
   ensureMyInfo() {
     if (this.myInfo) return this.myInfo;
-    this.myInfo = makeServerPeerInfo(MY_PEER_ID);
+    this.myInfo = makeServerPeerInfo(MY_PEER_ID, this.env);
     this.myInfo.featureFlag = {
       ...this.myInfo.featureFlag,
       isPublicServer: true,
@@ -177,7 +212,7 @@ export class PeerManager {
 
   ensureMyInfoWs2() {
     if (this.myInfoWs2) return this.myInfoWs2;
-    this.myInfoWs2 = makeServerPeerInfo(MY_PEER_ID_WS2);
+    this.myInfoWs2 = makeServerPeerInfo(MY_PEER_ID_WS2, this.env);
     this.myInfoWs2.featureFlag = {
       ...this.myInfoWs2.featureFlag,
       isPublicServer: true,
@@ -414,11 +449,37 @@ export class PeerManager {
         this.peersByGroup.delete(groupKey);
         this.peerInfosByGroup.delete(groupKey);
         this.peerConnVersions.delete(groupKey);
+        this.lastTopologySigByGroup.delete(groupKey);
       }
+      this._persistGroupPeerInfos(groupKey);
     }
 
-    console.log(`[PeerCleanup] Removed connection for peer ${peerId} from group ${groupKey}, stillConnected=${stillConnected}`);
+    if (this._getEnv('DEBUG') === '1') {
+      console.log(`[PeerCleanup] Removed connection for peer ${peerId} from group ${groupKey}, stillConnected=${stillConnected}`);
+    }
     return true;
+  }
+
+  _persistGroupPeerInfos(groupKey) {
+    if (!this.storage || !this.types) return;
+    const key = `peerInfos:${groupKey}`;
+    const infos = this._getPeerInfosMap(groupKey, false);
+    if (!infos || infos.size === 0) {
+      this.storage.delete(key).catch(() => {});
+      return;
+    }
+    const entries = [];
+    for (const [pid, info] of infos.entries()) {
+      if (pid === MY_PEER_ID || pid === MY_PEER_ID_WS2) continue;
+      try {
+        entries.push([pid, Array.from(this.types.RoutePeerInfo.encode(info).finish())]);
+      } catch (_) {}
+    }
+    if (entries.length === 0) {
+      this.storage.delete(key).catch(() => {});
+    } else {
+      this.storage.put(key, entries).catch(() => {});
+    }
   }
 
   // 返回该 peerId 的任意一个活跃连接（优先返回与 excludeWs 不同的端点，以分散流量）
@@ -465,24 +526,29 @@ export class PeerManager {
     return out;
   }
 
-  updatePeerInfo(groupKey, peerId, info) {
+  updatePeerInfo(groupKey, peerId, info, opts = {}) {
     const infos = this._getPeerInfosMap(groupKey, true);
     const isNew = !infos.has(peerId);
     infos.set(peerId, info);
-    if (isNew) {
+    if (isNew && !opts.silent) {
       this.bumpAllPeerConnVersions(groupKey);
+    }
+    if (!opts.silent && peerId !== MY_PEER_ID && peerId !== MY_PEER_ID_WS2) {
+      this._persistGroupPeerInfos(groupKey);
     }
   }
 
   broadcastRouteUpdate(types, groupKey, excludePeerId, opts = {}) {
     const forceFull = opts.forceFull !== undefined ? !!opts.forceFull : true;
+    // 在单次广播前统一递增全局版本号，确保同一次广播中所有端收到的版本号一致
+    this.globalNetworkVersion += 1;
     const pushForSet = (peers) => {
       if (!peers) return;
       for (const [peerId, set] of peers.entries()) {
         if (peerId === excludePeerId) continue;
         for (const ws of set) {
           if (ws.readyState === WS_OPEN) {
-            this.pushRouteUpdateTo(peerId, ws, types, { forceFull });
+            this.pushRouteUpdateTo(peerId, ws, types, { forceFull, skipVersionBump: true });
           }
         }
       }
@@ -534,13 +600,21 @@ export class PeerManager {
     }
 
     allPeers.add(targetPeerId);
-    // 两台服务器节点都应出现在路由拓扑中
+    // 两台服务器节点都应出现在路由拓扑中（去重，避免 myPeerId 重复出现）
     allPeers.add(MY_PEER_ID);
     allPeers.add(MY_PEER_ID_WS2);
-    const relevantPeers = [myPeerId, MY_PEER_ID, MY_PEER_ID_WS2, ...Array.from(allPeers).filter(p => p !== myPeerId && p !== MY_PEER_ID && p !== MY_PEER_ID_WS2).sort((a, b) => Number(a) - Number(b))];
+    const relevantPeers = [
+      MY_PEER_ID,
+      MY_PEER_ID_WS2,
+      ...Array.from(allPeers)
+        .filter(p => p !== MY_PEER_ID && p !== MY_PEER_ID_WS2)
+        .sort((a, b) => Number(a) - Number(b))
+    ];
     const defaultNetLen = myInfo.networkLength || 24;
 
-    console.log(`[RouteUpdate] Pushing route update to ${targetPeerId} via ${myPeerId} with ${relevantPeers.length} peers (including sub-peers)`);
+    if (this._getEnv('DEBUG') === '1') {
+      console.log(`[RouteUpdate] Pushing route update to ${targetPeerId} via ${myPeerId} with ${relevantPeers.length} peers`);
+    }
 
     const peerInfosItems = [];
     for (const pid of relevantPeers) {
@@ -648,36 +722,25 @@ export class PeerManager {
 
       console.log(`[ConnBitmap] Created hub-spoke topology for ${peerIdVersions.length} peers (${edgeCount} directed edges, star via server endpoints)`);
 
-      // --- 替换开始 ---
-      // 【核心修复】：引入基于时间戳的全局单调递增版本号，防止 Worker 重启或 P2P 交叉污染导致的版本回退
-      if (typeof this.globalNetworkVersion === 'undefined') {
-          // 初始化为当前秒数 (截断防止溢出 u32)，确保它比客户端当前所有的旧缓存版本都要大
-          this.globalNetworkVersion = Math.floor(Date.now() / 1000) % 2000000000;
-      }
-
       const bitmapBuf = Buffer.from(bitmap);
-      // 签名不再包含本地错误的独立版本号，只根据拓扑结构本身计算
       const sig = `${peerIdVersions.map(p => p.peerId).join(',')}|${bitmapBuf.toString('hex')}`;
 
-      // 只要网络拓扑发生任何变动，或者强制推送时，全局版本号 +1
-      if (forceFullLocal || sig !== session.lastConnBitmapSig) {
-          this.globalNetworkVersion += 1;
-          session.lastConnBitmapSig = sig;
-          console.log(`[ConnBitmap] Topology changed, global version bumped to: ${this.globalNetworkVersion}`);
+      // 仅在非广播（单点推送）且拓扑变化或强制全量时递增；广播时已在 broadcastRouteUpdate 统一递增
+      if (!opts.skipVersionBump && (forceFullLocal || sig !== session.lastConnBitmapSig)) {
+        this.globalNetworkVersion += 1;
       }
+      session.lastConnBitmapSig = sig;
 
       const currentVersion = this.globalNetworkVersion;
-      // 将所有 peer 的版本号强制刷为最新的全局版本号
       for (let i = 0; i < peerIdVersions.length; i++) {
-          peerIdVersions[i].version = currentVersion;
+        peerIdVersions[i].version = currentVersion;
       }
 
       connBitmap = { peerIds: peerIdVersions, bitmap: bitmapBuf, version: currentVersion };
-      // --- 替换结束 ---
     }
 
     const foreignNetworkInfos = (() => {
-      const mode = (process.env.EASYTIER_HANDSHAKE_MODE || 'foreign').toLowerCase();
+      const mode = String(this._getEnv('EASYTIER_HANDSHAKE_MODE', 'foreign')).toLowerCase();
       if (mode === 'same' || mode === 'same_network') return null;
       const version = session.foreignNetVer + 1;
       session.foreignNetVer = version;
@@ -685,7 +748,7 @@ export class PeerManager {
         infos: [{
           key: {
             peerId: myPeerId,
-            networkName: process.env.EASYTIER_PUBLIC_SERVER_NETWORK_NAME || 'dev-websocket-relay'
+            networkName: this._getEnv('EASYTIER_PUBLIC_SERVER_NETWORK_NAME', 'dev-websocket-relay')
           },
           value: {
             foreignPeerIds: Array.from(allPeers),
@@ -721,6 +784,7 @@ export class PeerManager {
     const rpcRequestPayload = { request: reqBytes, timeoutMs: 5000 };
     const rpcRequestBytes = t.RpcRequest.encode(rpcRequestPayload).finish();
 
+    const ospfMethodIdx = this._getEnv('EASYTIER_OSPF_ROUTE_METHOD_INDEX');
     const rpcReqPacket = {
       fromPeer: myPeerId,
       toPeer: targetPeerId,
@@ -729,7 +793,7 @@ export class PeerManager {
         domainName: ws.domainName || "public_server",
         protoName: 'OspfRouteRpc',
         serviceName: 'OspfRouteRpc',
-        methodIndex: process.env.EASYTIER_OSPF_ROUTE_METHOD_INDEX ? Number(process.env.EASYTIER_OSPF_ROUTE_METHOD_INDEX) : 1
+        methodIndex: ospfMethodIdx ? Number(ospfMethodIdx) : 1
       },
       body: rpcRequestBytes,
       isRequest: true,

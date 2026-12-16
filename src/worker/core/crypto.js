@@ -177,6 +177,11 @@ export function decryptAesGcm(payload, key) {
 }
 
 export function randomU64String() {
+  if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    const arr = new BigUint64Array(1);
+    globalThis.crypto.getRandomValues(arr);
+    return arr[0].toString();
+  }
   const b = getRandomBytes(8);
   let x = 0n;
   for (let i = 0; i < 8; i++) {
@@ -208,8 +213,8 @@ export function wrapPacket(createHeader, fromPeerId, toPeerId, packetType, paylo
     flags |= 1;
   }
 
-  const headerBuf = createHeader(fromPeerId, toPeerId, packetType, body.length);
-  headerBuf.writeUInt8(flags, 9);
+  const headerBuf = createHeader(fromPeerId, toPeerId, packetType, body.length, 0, 1, ws?.env);
+  headerBuf.writeUInt8(headerBuf.readUInt8(9) | flags, 9);
   headerBuf.writeUInt32LE(body.length, 12);
 
   return Buffer.concat([headerBuf, body]);

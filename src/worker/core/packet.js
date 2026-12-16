@@ -14,12 +14,13 @@ export function parseHeader(buffer) {
   };
 }
 
-export function createHeader(fromPeerId, toPeerId, packetType, payloadLen, flags = 0, forwardCounter = 1) {
+export function createHeader(fromPeerId, toPeerId, packetType, payloadLen, flags = 0, forwardCounter = 1, env = null) {
   const buffer = Buffer.alloc(HEADER_SIZE);
-  
-  // 【新增功能】：注入 Latency First 标志位 (0x02)
+  const latencyFirst = env?.EASYTIER_LATENCY_FIRST ?? (typeof process !== 'undefined' ? process.env?.EASYTIER_LATENCY_FIRST : undefined);
+
+  // 注入 Latency First 标志位 (0x02)
   let finalFlags = flags;
-  if (process.env.EASYTIER_LATENCY_FIRST === "1") {
+  if (latencyFirst === '1') {
     finalFlags |= 0x02;
   }
 
@@ -30,6 +31,6 @@ export function createHeader(fromPeerId, toPeerId, packetType, payloadLen, flags
   buffer.writeUInt8(forwardCounter, 10);
   buffer.writeUInt8(0, 11);
   buffer.writeUInt32LE(payloadLen, 12);
-  
+
   return buffer;
 }

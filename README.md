@@ -162,17 +162,12 @@ easytier-ws-relay/
 在 `wrangler.toml` 的 `[vars]` 中配置以下参数：
 
 ### 基础配置
-- `EASYTIER_DISABLE_RELAY`: `"1"` 开启纯 P2P，默认 `"0"`
+- `EASYTIER_DISABLE_RELAY`: `"1"` 开启纯 P2P（仅转发信令，丢弃 Data 中继包），默认 `"0"`
 - `EASYTIER_COMPRESS_RPC`: `"0"` 关闭 RPC 压缩（调试用），默认 `"1"`
 - `WS_PATH`: `/ws` 路径，默认 `"ws"`
 - `WS2_PATH`: `/ws2` 路径，默认 `"ws2"`
-- `WS_DISCONNECT_INTERVAL_MS`: `/ws` 主动断开间隔（毫秒），默认 `90000`
-- `WS2_FIRST_DISCONNECT_INTERVAL_MS`: `/ws2` 首次连接断开间隔（毫秒），默认 `45000`
-- `WS2_DISCONNECT_INTERVAL_MS`: `/ws2` 后续连接断开间隔（毫秒），默认 `90000`
-
-### 心跳与超时配置（解决幽灵节点问题）
-- `EASYTIER_HEARTBEAT_INTERVAL`: 心跳间隔（毫秒），默认 `10000`（10 秒）
-- `EASYTIER_CONNECTION_TIMEOUT`: 连接超时（毫秒），默认 `25000`（25 秒）
+- `EASYTIER_SESSION_TTL_MS`: 路由会话缓存 TTL（毫秒），默认 `180000`
+- `DEBUG`: 设为 `"1"` 开启详细调试日志，默认 `"0"`（关闭以降低 CPU 消耗）
 
 ### 高级功能配置
 - `EASYTIER_NETWORK_NAME`: 私有网络名称，留空为公开服务器
@@ -202,26 +197,13 @@ Durable Object 默认会根据请求来源自动选择最近的地区部署。�
 
 修改完配置后按正常方式运行 `wrangler dev` 测试或 `wrangler deploy` 部署即可生效。
 
-### 双端点 /ws + /ws2 错开断开（规避 Cloudflare Workers 免费 WS 100s 限制）
+### 双端点 /ws + /ws2 多路冗余（兜底边缘网络空闲超时与断连）
 
-Cloudflare Workers 免费版的 WebSocket 连接最长存活 100 秒。本项目通过双端点机制解决：
+Cloudflare 边缘代理对空闲超过 100 秒的 WebSocket 连接可能会断开，本项目基于 Durable Objects WebSocket Hibernation API 并提供双端点多路冗余：
 
-- 新增 `/ws2` 节点，客户端同时连接 `/ws` 与 `/ws2`，并将它们当作两台独立的服务器。
-- 服务端在握手后启动主动断开定时器：
-  - `/ws` 每到 90 秒断开一次（在 100s 限制前留出重连余量）。
-  - `/ws2` 第一次在 45 秒断开，之后每 90 秒断开一次，从而与 `/ws` 的断开时刻永久错开 45 秒。
-- 断开使用自定义关闭码 `4000 (server-rotate)`，客户端识别后应立即重连。
-- 错开后任意时刻至少有一路连接存活，保证组网不中断。
-
-`/ws` 与 `/ws2` 共用同一个 Durable Object，两个端点上的对等节点共享路由表。
-`/ws2` 使用不同的服务器 Peer ID（`10000002`），因此客户端会把它视作另一台独立的中继服务器。
-
-相关配置项（`wrangler.toml`）：
-
-- `WS2_PATH`: `/ws2` 的路径，默认 `ws2`
-- `WS_DISCONNECT_INTERVAL_MS`: `/ws` 主动断开间隔，默认 `90000`
-- `WS2_FIRST_DISCONNECT_INTERVAL_MS`: `/ws2` 首次连接的断开间隔，默认 `45000`
-- `WS2_DISCONNECT_INTERVAL_MS`: `/ws2` 后续连接的断开间隔，默认 `90000`
+- `/ws`（Peer ID `10000001`）与 `/ws2`（Peer ID `10000002`）共用同一个 Durable Object，共享路由表和节点状态。
+- 客户端同时连接 `/ws` 与 `/ws2` 时，会被识别为两条独立的中继通道。即使单条连接因 100s 空闲或边缘节点波动断开重连，另一条通道仍可实时转发流量，保证长连接不断。
+- 基于 Hibernation API，连接静默时 DO 自动休眠不计费，断线由 Cloudflare 运行时自动触发 `webSocketClose` 清理。
 
 ## 客户端连接说明
 

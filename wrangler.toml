@@ -9,16 +9,10 @@ compatibility_flags = ["nodejs_compat"]
 # ws目录
 WS_PATH = "ws"
 
-# ws2目录（第二节点，客户端当作独立服务器连接，与 /ws 错开断开时间以规避 100s 限制）
+# ws2目录（第二节点，客户端当作独立服务器连接，与 /ws 形成双路冗余）
 WS2_PATH = "ws2"
 
-# 服务端主动断开时间（毫秒）。Cloudflare Workers 免费 WS 最长 100s，这里 90s 留出重连余量
-WS_DISCONNECT_INTERVAL_MS = "90000"
-# /ws2 第一次连接提前到 45s 断开，之后每 90s 断开一次，从而与 /ws 错开 45s
-WS2_FIRST_DISCONNECT_INTERVAL_MS = "45000"
-WS2_DISCONNECT_INTERVAL_MS = "90000"
-
-# 转发，0为关闭，1为开启
+# 转发，0为关闭，1为开启（设为 1 时仅转发打洞信令，丢弃 Data 中继包）
 EASYTIER_DISABLE_RELAY = "0"
 
 EASYTIER_COMPRESS_RPC = "1"
@@ -32,10 +26,11 @@ EASYTIER_NETWORK_NAME = ""
 # 延迟优先模式：设为 "1" 开启，开启后中继发出的包会带上特权标志位，加速路由收敛
 EASYTIER_LATENCY_FIRST = "1"
 
-# 心跳与超时配置（缩短时间，解决节点不消失的问题）
-EASYTIER_HEARTBEAT_INTERVAL = "10000" # 10秒发一次心跳
-EASYTIER_CONNECTION_TIMEOUT = "25000" # 25秒无响应则踢出
+# 会话过期时间（毫秒）
 EASYTIER_SESSION_TTL_MS = "180000"
+
+# 调试日志开关（"1" 开启详细日志，默认关闭以节省 CPU）
+DEBUG = "0"
 
 [durable_objects]
 bindings = [

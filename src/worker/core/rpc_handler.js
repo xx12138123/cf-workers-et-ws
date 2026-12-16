@@ -59,7 +59,8 @@ function sendRpcResponse(ws, toPeerId, reqRpcPacket, types, responseBodyBytes) {
     console.error(`sendRpcResponse aborted: socket not open (readyState=${ws ? ws.readyState : 'nil'}) toPeer=${toPeerId}`);
     return;
   }
-  const compressEnabled = process.env.EASYTIER_COMPRESS_RPC !== '0';
+  const compressEnv = ws?.env?.EASYTIER_COMPRESS_RPC ?? (typeof process !== 'undefined' ? process.env?.EASYTIER_COMPRESS_RPC : undefined);
+  const compressEnabled = compressEnv !== '0';
   let responseBody = responseBodyBytes;
   let compressionInfo = { algo: 1, acceptedAlgo: 1 };
   if (compressEnabled && responseBodyBytes && responseBodyBytes.length > 256 && isCompressionAvailable()) {
@@ -103,7 +104,10 @@ function sendRpcResponse(ws, toPeerId, reqRpcPacket, types, responseBodyBytes) {
     txIdValue = String(txId);
     txIdType = typeof txId;
   }
-  console.log(`sendRpcResponse: transactionId=${txIdValue} (${txIdType}) raw=${JSON.stringify(txId)}`);
+  const debug = ws?.env?.DEBUG === '1';
+  if (debug) {
+    console.log(`sendRpcResponse: transactionId=${txIdValue} (${txIdType})`);
+  }
 
   // Convert transactionId to proper Long format for protobuf encoding
   const txIdForEncoding = toLongForProto(txId);
@@ -124,7 +128,9 @@ function sendRpcResponse(ws, toPeerId, reqRpcPacket, types, responseBodyBytes) {
   const buf = wrapPacket(createHeader, ws.serverPeerId || MY_PEER_ID, toPeerId, PacketType.RpcResp, rpcPacketBytes, ws);
   try {
     ws.send(buf);
-    console.log(`RpcResp -> to=${toPeerId} txLen=${buf.length} txTransaction=${txIdValue} SUCCESS`);
+    if (debug) {
+      console.log(`RpcResp -> to=${toPeerId} txLen=${buf.length} txTransaction=${txIdValue} SUCCESS`);
+    }
   } catch (e) {
     console.error(`sendRpcResponse to ${toPeerId} failed: ${e.message}`);
     // Re-throw to ensure caller knows the send failed
@@ -165,7 +171,10 @@ export function handleRpcReq(ws, header, payload, types) {
       txIdType = typeof txId;
       txIdDetails = '';
     }
-    console.log(`handleRpcReq: from=${header.fromPeerId} transactionId=${txIdValue} (${txIdType}) ${txIdDetails} raw=${JSON.stringify(txId)}`);
+    const debug = ws?.env?.DEBUG === '1';
+    if (debug) {
+      console.log(`handleRpcReq: from=${header.fromPeerId} transactionId=${txIdValue} (${txIdType}) ${txIdDetails}`);
+    }
 
     if (rpcPacket.compressionInfo && rpcPacket.compressionInfo.algo > 1 && isCompressionAvailable()) {
       try {
@@ -205,7 +214,7 @@ export function handleRpcReq(ws, header, payload, types) {
         }
         state.globalPeerMap.set(String(myPeerId), { directPeers, lastSeen: Date.now() });
 
-        const snapshot = buildPeerCenterResponseMap(groupKey, state);
+        const snapshot = buildPeerCenterResponseMap(groupKey, state, pm());
         state.digest = calcPeerCenterDigestFromMap(snapshot);
 
         const respBytes = types.ReportPeersResponse.encode({}).finish();
@@ -222,7 +231,7 @@ export function handleRpcReq(ws, header, payload, types) {
           return;
         }
 
-        const snapshot = buildPeerCenterResponseMap(groupKey, state);
+        const snapshot = buildPeerCenterResponseMap(groupKey, state, pm());
         state.digest = calcPeerCenterDigestFromMap(snapshot);
         const respBytes = types.GetGlobalPeerMapResponse.encode({
           globalPeerMap: snapshot,
@@ -263,39 +272,44 @@ export function handleRpcReq(ws, header, payload, types) {
 
 export function handleRpcResp(ws, header, payload, types) {
   try {
-    console.log(`RpcResp <- from=${header.fromPeerId} to=${header.toPeerId} len=${payload.length} packetType=${header.packetType} forwardCounter=${header.forwardCounter}`);
+    const debug = ws?.env?.DEBUG === '1';
+    if (debug) {
+      console.log(`RpcResp <- from=${header.fromPeerId} to=${header.toPeerId} len=${payload.length} packetType=${header.packetType} forwardCounter=${header.forwardCounter}`);
+    }
     const rpcPacket = types.RpcPacket.decode(payload);
 
     // Detailed logging for transactionId debugging
     const txId = rpcPacket.transactionId;
-    let txIdValue, txIdType, txIdDetails;
-    if (txId && typeof txId === 'object' && txId.constructor && txId.constructor.name === 'Long') {
-      txIdValue = txId.toString();
-      txIdType = 'Long';
-      txIdDetails = `low=${txId.low}, high=${txId.high}, unsigned=${txId.unsigned}`;
-    } else if (typeof txId === 'bigint') {
-      txIdValue = txId.toString();
-      txIdType = 'BigInt';
-      txIdDetails = '';
-    } else if (typeof txId === 'string') {
-      txIdValue = txId;
-      txIdType = 'String';
-      txIdDetails = '';
-    } else if (typeof txId === 'number') {
-      txIdValue = String(txId);
-      txIdType = 'Number';
-      txIdDetails = '';
-    } else if (txId && typeof txId === 'object' && typeof txId.low === 'number' && typeof txId.high === 'number') {
-      const combined = (BigInt(txId.high) << 32n) | BigInt(txId.low >>> 0);
-      txIdValue = combined.toString();
-      txIdType = 'Long-like';
-      txIdDetails = `low=${txId.low}, high=${txId.high}`;
-    } else {
-      txIdValue = String(txId);
-      txIdType = typeof txId;
-      txIdDetails = '';
+    if (debug) {
+      let txIdValue, txIdType, txIdDetails;
+      if (txId && typeof txId === 'object' && txId.constructor && txId.constructor.name === 'Long') {
+        txIdValue = txId.toString();
+        txIdType = 'Long';
+        txIdDetails = `low=${txId.low}, high=${txId.high}, unsigned=${txId.unsigned}`;
+      } else if (typeof txId === 'bigint') {
+        txIdValue = txId.toString();
+        txIdType = 'BigInt';
+        txIdDetails = '';
+      } else if (typeof txId === 'string') {
+        txIdValue = txId;
+        txIdType = 'String';
+        txIdDetails = '';
+      } else if (typeof txId === 'number') {
+        txIdValue = String(txId);
+        txIdType = 'Number';
+        txIdDetails = '';
+      } else if (txId && typeof txId === 'object' && typeof txId.low === 'number' && typeof txId.high === 'number') {
+        const combined = (BigInt(txId.high) << 32n) | BigInt(txId.low >>> 0);
+        txIdValue = combined.toString();
+        txIdType = 'Long-like';
+        txIdDetails = `low=${txId.low}, high=${txId.high}`;
+      } else {
+        txIdValue = String(txId);
+        txIdType = typeof txId;
+        txIdDetails = '';
+      }
+      console.log(`handleRpcResp: transactionId=${txIdValue} (${txIdType}) ${txIdDetails}`);
     }
-    console.log(`handleRpcResp: transactionId=${txIdValue} (${txIdType}) ${txIdDetails} raw=${JSON.stringify(txId)}`);
     if (rpcPacket.compressionInfo && rpcPacket.compressionInfo.algo > 1 && isCompressionAvailable()) {
       try {
         rpcPacket.body = gunzipMaybe(rpcPacket.body);

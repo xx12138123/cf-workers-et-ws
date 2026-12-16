@@ -34,10 +34,29 @@ export class RelayRoom {
     this.types = loadProtos();
     this.peerManager = getPeerManager();
     this.peerManager.setTypes(this.types);
+    this.peerManager.setEnv(this.env);
+    this.peerManager.setStorage(this.state.storage);
 
-    // 休眠恢复：重建每条 WebSocket 的元数据并重新注册到 peerManager。
-    // CF 在 DO 重建后会把所有存活连接通过 getWebSockets() 返回。
-    this.state.getWebSockets().forEach((ws) => this._restoreSocket(ws));
+    // 休眠恢复：从 DO storage 恢复持久化的 RoutePeerInfo，并重建所有存活 WebSocket 的元数据。
+    this.state.blockConcurrencyWhile(async () => {
+      try {
+        const stored = await this.state.storage.list({ prefix: 'peerInfos:' });
+        for (const [key, entries] of stored.entries()) {
+          const groupKey = key.slice('peerInfos:'.length);
+          if (Array.isArray(entries)) {
+            for (const [peerId, bytes] of entries) {
+              try {
+                const info = this.types.RoutePeerInfo.decode(new Uint8Array(bytes));
+                this.peerManager.updatePeerInfo(groupKey, peerId, info, { silent: true });
+              } catch (_) {}
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[Hibernation] Failed to restore peerInfos from storage:', e.message);
+      }
+      this.state.getWebSockets().forEach((ws) => this._restoreSocket(ws));
+    });
   }
 
   async fetch(request) {
@@ -60,29 +79,48 @@ export class RelayRoom {
 
   async webSocketMessage(ws, message) {
     try {
-      let buffer = null;
-      if (message instanceof ArrayBuffer) {
-        buffer = Buffer.from(message);
-      } else if (message instanceof Uint8Array) {
-        buffer = Buffer.from(message);
-      } else if (ArrayBuffer.isView(message) && message.buffer) {
-        buffer = Buffer.from(message.buffer);
+      // 热路径零拷贝快速转发：对于 PacketType.Data，直接用 DataView 读 16 字节包头并转发原始消息
+      if (message instanceof ArrayBuffer || ArrayBuffer.isView(message)) {
+        const view = message instanceof ArrayBuffer
+          ? new DataView(message)
+          : new DataView(message.buffer, message.byteOffset, message.byteLength);
+        if (view.byteLength < HEADER_SIZE) return;
+        ws.lastSeen = Date.now();
+        const packetType = view.getUint8(8);
+        if (packetType === PacketType.Data) {
+          if (this.peerManager.isPureP2PMode()) return;
+          const toPeerId = view.getUint32(4, true);
+          const targetWs = this.peerManager.getPeerWs(toPeerId, ws.groupKey, ws);
+          if (targetWs && targetWs.readyState === 1) {
+            if (ws.groupKey && targetWs.groupKey && ws.groupKey !== targetWs.groupKey) return;
+            try {
+              targetWs.send(message);
+            } catch (e) {
+              this.peerManager.removePeer(targetWs);
+              try {
+                this.peerManager.broadcastRouteUpdate(this.types, ws.groupKey);
+              } catch (_) {}
+            }
+          }
+          return;
+        }
       } else {
-        console.warn('[ws] unsupported message type', typeof message);
         return;
       }
-      console.log(`[ws] recv len=${buffer.length} endpoint=${ws.endpointType}`);
-      ws.lastSeen = Date.now();
+
+      const buffer = message instanceof ArrayBuffer
+        ? Buffer.from(message)
+        : Buffer.from(message.buffer, message.byteOffset, message.byteLength);
       const header = parseHeader(buffer);
-      if (!header) {
-        console.error('[ws] parseHeader failed, raw hex=', buffer.toString('hex'));
-        return;
+      if (!header) return;
+
+      const debug = this.env?.DEBUG === '1';
+      if (debug) {
+        console.log(`[ws] header from=${header.fromPeerId} to=${header.toPeerId} type=${header.packetType} len=${header.len} endpoint=${ws.endpointType}`);
       }
-      console.log(`[ws] header from=${header.fromPeerId} to=${header.toPeerId} type=${header.packetType} len=${header.len}`);
       const payload = buffer.subarray(HEADER_SIZE);
       switch (header.packetType) {
         case PacketType.HandShake:
-          console.log(`[ws] -> handleHandshake payload hex=${payload.toString('hex')}`);
           handleHandshake(ws, header, payload, this.types);
           break;
         case PacketType.Ping:
@@ -107,22 +145,13 @@ export class RelayRoom {
             handleRpcResp(ws, header, payload, this.types);
             break;
           }
-          if (header.packetType !== PacketType.Data) {
-            console.log(`[ws] -> forward RpcResp type=${header.packetType} from=${header.fromPeerId} to=${header.toPeerId} len=${payload.length}`);
-          }
           handleForwarding(ws, header, buffer, this.types);
           break;
-        case PacketType.Data:
         default:
-          if (header.packetType !== PacketType.Data) {
-            console.log(`[ws] -> forward type=${header.packetType} len=${payload.length}`);
-          }
           handleForwarding(ws, header, buffer, this.types);
       }
     } catch (e) {
       console.error('relay_room message handling error:', e);
-      // 不立即关闭连接，只记录错误
-      // 连接稳定性比单个消息处理失败更重要
     }
   }
 
@@ -156,6 +185,7 @@ export class RelayRoom {
   }
 
   _initSocket(ws, meta = {}, endpointType = EndpointType.WS) {
+    ws.env = this.env;
     ws.endpointType = meta.endpointType || endpointType;
     ws.serverPeerId = serverPeerIdFor(ws.endpointType);
     ws.peerId = meta.peerId || null;
@@ -188,6 +218,5 @@ export class RelayRoom {
     // 应用层 Pong：更新活跃时间。不再用于超时检测（由 CF 传输层负责断线检测），
     // 保留是为了兼容 EasyTier 客户端的应用层心跳协议。
     ws.lastSeen = Date.now();
-    console.log(`[ws] Received pong from peer ${ws.peerId}`);
   }
 }

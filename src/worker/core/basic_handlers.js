@@ -119,11 +119,12 @@ function handleHandshake(ws, header, payload, types) {
       return;
     }
 
+    const getEnv = (k) => ws?.env?.[k] ?? (typeof process !== 'undefined' ? process.env?.[k] : undefined);
     const clientNetworkName = req.networkName || '';
     
     // 【新增功能】：私有模式拦截
     // 如果 Worker 配置了私有网络名，且客户端请求的网络名不一致，直接拒绝连接
-    const privateNetworkName = process.env.EASYTIER_NETWORK_NAME || '';
+    const privateNetworkName = getEnv('EASYTIER_NETWORK_NAME') || '';
     if (privateNetworkName && clientNetworkName !== privateNetworkName) {
       console.error(`[Private Mode] Rejected: Expected ${privateNetworkName}, got ${clientNetworkName}`);
       ws.close(1008, "Network name mismatch");
@@ -132,7 +133,7 @@ function handleHandshake(ws, header, payload, types) {
 
     // 根据是否配置了私有网络名，判断是否为公开服务器
     const isPublicServer = !privateNetworkName;
-    const serverNetworkName = privateNetworkName || process.env.EASYTIER_PUBLIC_SERVER_NETWORK_NAME || 'public_server';
+    const serverNetworkName = privateNetworkName || getEnv('EASYTIER_PUBLIC_SERVER_NETWORK_NAME') || 'public_server';
 
     // ... (中间的 networkDigestRegistry 等逻辑保持原版不变) ...
 
@@ -197,31 +198,32 @@ function handleHandshake(ws, header, payload, types) {
     updateNetworkGroupActivity(groupKey);
     // 使用完整的初始 peer_info，确保 feature_flag 等字段不缺失，
     // 避免其他客户端因 proto 字段缺失而误判 disable_p2p 状态。
-    pm.updatePeerInfo(ws.groupKey, req.myPeerId, makeInitialClientPeerInfo(req.myPeerId, process.env.EASYTIER_NETWORK_LENGTH));
+    pm.updatePeerInfo(ws.groupKey, req.myPeerId, makeInitialClientPeerInfo(req.myPeerId, getEnv('EASYTIER_NETWORK_LENGTH')));
     // 【修改】：使用动态的公开服务器标志
     pm.setPublicServerFlag(isPublicServer);
     ws.crypto = { enabled: false };
 
+    // 更新 attachment 供 Hibernation 恢复
+    ws.serializeAttachment?.({
+      peerId: ws.peerId,
+      groupKey: ws.groupKey,
+      domainName: ws.domainName,
+      serverSessionId: ws.serverSessionId,
+      endpointType: ws.endpointType,
+    });
+
     const respBuffer = types.HandshakeRequest.encode(respPayload).finish();
-    const respHeader = createHeader(myPeerId, req.myPeerId, PacketType.HandShake, respBuffer.length);
-    
-    // 改进发送逻辑：添加延迟确保客户端准备好接收
-    setTimeout(() => {
+    const respHeader = createHeader(myPeerId, req.myPeerId, PacketType.HandShake, respBuffer.length, 0, 1, ws.env);
+
+    // 同步发送握手响应（WebSocket 在 webSocketMessage 时已处于 OPEN，避免 setTimeout 阻止 DO 休眠）
+    if (ws.readyState === WS_OPEN) {
       try {
-        // 检查连接状态
-        if (ws.readyState !== WS_OPEN) {
-          console.error(`WebSocket not open when sending handshake response to ${req.myPeerId}, state: ${ws.readyState}`);
-          return;
-        }
-        
         ws.send(Buffer.concat([respHeader, Buffer.from(respBuffer)]));
-        console.log(`Handshake response sent to peer ${req.myPeerId}, payload length: ${respBuffer.length}`);
       } catch (sendError) {
         console.error(`Failed to send handshake response to ${req.myPeerId}:`, sendError);
-        // 不立即关闭连接，让心跳机制处理
       }
-    }, 10); // 10ms延迟确保客户端准备好
-    
+    }
+
     if (!ws.serverSessionId) {
       ws.serverSessionId = randomU64String();
     }
@@ -229,24 +231,14 @@ function handleHandshake(ws, header, payload, types) {
       ws.weAreInitiator = false;
     }
 
-    setTimeout(() => {
+    if (ws.readyState === WS_OPEN) {
       try {
-        if (ws.readyState === WS_OPEN) {
-          const pm = getPeerManager();
-          
-          // 为新设备推送完整的路由信息
-          pm.pushRouteUpdateTo(req.myPeerId, ws, types, { forceFull: true });
-          
-          // 为所有现有设备广播路由更新，包括新设备
-          // 确保所有设备都能获得最新的连接位图
-          pm.broadcastRouteUpdate(types, ws.groupKey, null, { forceFull: true });
-          
-          console.log(`[Handshake] Initial route updates completed for peer ${req.myPeerId}`);
-        }
+        pm.pushRouteUpdateTo(req.myPeerId, ws, types, { forceFull: true });
+        pm.broadcastRouteUpdate(types, ws.groupKey, req.myPeerId, { forceFull: true });
       } catch (e) {
         console.error(`Failed to push initial route update to ${req.myPeerId}:`, e.message);
       }
-    }, 50);
+    }
 
   } catch (e) {
     console.error('Handshake error:', e);
@@ -265,8 +257,11 @@ function handlePing(ws, header, payload) {
 }
 
 function handleForwarding(sourceWs, header, fullMessage, types) {
-  const targetPeerId = header.toPeerId;
   const pm = getPeerManager();
+  if (pm.isPureP2PMode() && header.packetType === PacketType.Data) {
+    return;
+  }
+  const targetPeerId = header.toPeerId;
   // 该 peerId 可能同时有 /ws 与 /ws2 两条连接，任选一条可用连接转发（优先非当前连接）
   const targetWs = pm.getPeerWs(targetPeerId, sourceWs && sourceWs.groupKey, sourceWs);
 

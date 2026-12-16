@@ -81,11 +81,11 @@ export function buildPeerCenterResponseMap(groupKey, state, peerManager) {
   const allKnownPeers = new Set();
   
   // 1. 添加直接连接的 peer
-  const directPeers = peerManager.listPeerIdsInGroup(groupKey);
+  const directPeers = peerManager ? peerManager.listPeerIdsInGroup(groupKey) : [];
   directPeers.forEach(peerId => allKnownPeers.add(peerId));
   
   // 2. 添加通过路由信息发现的 peer
-  const infos = peerManager._getPeerInfosMap(groupKey, false);
+  const infos = peerManager ? peerManager._getPeerInfosMap(groupKey, false) : null;
   if (infos) {
     for (const pid of infos.keys()) {
       allKnownPeers.add(pid);
